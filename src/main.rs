@@ -1,3 +1,5 @@
+mod hf;
+mod hf_model;
 mod model;
 
 use std::collections::HashMap;
@@ -13,7 +15,7 @@ use model::{Model, BOS, CONTEXT, EOS, WIDTH};
 use serde::Deserialize;
 
 #[derive(Parser)]
-#[command(about = "CPU reference implementation of supervised causal language model fine-tuning")]
+#[command(about = "Rust implementation of supervised causal language model fine-tuning")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -21,6 +23,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Train, evaluate or generate with a local Hugging Face model.
+    #[command(subcommand)]
+    Hf(hf::Command),
     /// Create a randomly initialized base checkpoint.
     Init {
         #[arg(long)]
@@ -96,6 +101,13 @@ fn prompt_tokens(prompt: &str) -> Vec<u32> {
 }
 
 fn read_data(path: &Path) -> Result<Vec<Sequence>> {
+    read_data_with(path, encode)
+}
+
+fn read_data_with(
+    path: &Path,
+    encode: impl Fn(Example) -> Result<Sequence>,
+) -> Result<Vec<Sequence>> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut examples = Vec::new();
     for (index, line) in BufReader::new(file).lines().enumerate() {
@@ -153,14 +165,19 @@ fn save_checkpoint(base: &VarMap, adapter: &VarMap, scale: f64, path: &Path) -> 
 fn sequence_loss(model: &Model, sequence: &Sequence) -> Result<Tensor> {
     let logits = model.forward(&sequence.inputs)?;
     let logits = logits.narrow(0, sequence.completion_start, sequence.targets.len())?;
+    completion_loss(&logits, &sequence.targets)
+}
+
+fn completion_loss(logits: &Tensor, targets: &[u32]) -> Result<Tensor> {
     Ok(loss::cross_entropy(
-        &logits,
-        &Tensor::new(sequence.targets.as_slice(), &Device::Cpu)?,
+        logits,
+        &Tensor::new(targets, logits.device())?,
     )?)
 }
 
 fn run(command: Command) -> Result<()> {
     match command {
+        Command::Hf(command) => hf::run(command)?,
         Command::Init { output } => {
             let base = VarMap::new();
             build(&base, None, 0, 0.)?;
