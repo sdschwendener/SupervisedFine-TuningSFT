@@ -8,6 +8,10 @@ fn transformers_parity_and_lora() -> Result<()> {
     let ids = [3u32, 4, 5, 6, 7, 8, 9];
     let targets = [7, 8, 9, 2];
     for family in [
+        "gemma",
+        "gemma-gguf",
+        "qwen2-window",
+        "qwen3-window",
         "gemma2",
         "gemma2-erf",
         "gemma2-gguf",
@@ -29,7 +33,7 @@ fn transformers_parity_and_lora() -> Result<()> {
             if family.ends_with("-gguf") {
                 gguf::load(&dir.join("model.gguf"), &config, &Device::Cpu, DType::F32)
             } else {
-                load_weights(&dir, &config, &Device::Cpu, DType::F32)
+                load_weights(&dir, &config, &Device::Cpu, DType::F32, None)
             }
         };
         let load = |mode| Model::new(&config, weights()?, mode, Device::Cpu, DType::F32);
@@ -74,10 +78,16 @@ fn transformers_parity_and_lora() -> Result<()> {
             gradient_error < 4e-5,
             "{family}: gradient error {gradient_error}"
         );
-        let model = load(Training::Lora { rank: 4, scale: 1. })?;
+        let model = load(Training::Lora {
+            rank: 4,
+            scale: 1.,
+            targets: vec![],
+            seed: Some(123),
+        })?;
         let loss = || crate::completion_loss(&model.forward(&ids, 3)?, &targets);
         let initial = loss()?.to_scalar::<f32>()?;
-        let mut optimizer = AdamW::new_lr(model.parameters(), 0.01)?;
+        let vars = model.parameters().iter().map(|(_, v)| v.clone()).collect();
+        let mut optimizer = AdamW::new_lr(vars, 0.01)?;
         for _ in 0..12 {
             optimizer.backward_step(&loss()?)?;
         }
@@ -87,9 +97,9 @@ fn transformers_parity_and_lora() -> Result<()> {
             "{family}: training loss {initial} -> {final_loss}"
         );
         let save = tempfile::tempdir()?;
-        model.save_adapter(&dir, save.path())?;
+        model.save_adapter(&dir, save.path(), family)?;
         let mut base = weights()?;
-        apply_adapter(&mut base, save.path())?;
+        apply_adapter(&mut base, save.path(), family)?;
         let merged = Model::new(&config, base, Training::Frozen, Device::Cpu, DType::F32)?;
         let delta = (model.forward(&ids, 0)? - merged.forward(&ids, 0)?)?
             .abs()?

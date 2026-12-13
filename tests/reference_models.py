@@ -10,6 +10,7 @@ import torch
 from safetensors.torch import save_file
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import (
+    GemmaConfig, GemmaForCausalLM, Qwen2Config, Qwen2ForCausalLM, Qwen3Config, Qwen3ForCausalLM,
     Gemma2Config, Gemma2ForCausalLM, Phi3Config, Phi3ForCausalLM,
     KimiLinearConfig, KimiLinearForCausalLM, DeepseekV32Config, DeepseekV32ForCausalLM,
     DeepseekV3Config, DeepseekV3ForCausalLM, MixtralConfig, MixtralForCausalLM,
@@ -60,6 +61,11 @@ variants.extend([
         layer_types=["linear_attention","full_attention"], mlp_layer_types=["sparse","dense"])),
     ("gemma2-erf", Gemma2ForCausalLM, Gemma2Config(**common, head_dim=8, sliding_window=3,
         hidden_activation="gelu", initializer_range=.15)),
+    ("gemma", GemmaForCausalLM, GemmaConfig(**common, head_dim=8, initializer_range=.12)),
+    ("qwen2-window", Qwen2ForCausalLM, Qwen2Config(**common, use_sliding_window=True,
+        sliding_window=3, max_window_layers=1)),
+    ("qwen3-window", Qwen3ForCausalLM, Qwen3Config(**common, head_dim=8, use_sliding_window=True,
+        sliding_window=3, layer_types=["sliding_attention", "full_attention"])),
 ])
 for name, model_class, config in variants:
     path = root / name
@@ -81,6 +87,11 @@ for name, model_class, config in variants:
     raw = json.loads(config_path.read_text())
     if name == "kimi_k2":
         raw["model_type"] = "kimi_k2"
+    if name == "gemma":
+        raw.pop("tie_word_embeddings", None)
+        raw["hidden_act"] = "gelu"
+    if name == "qwen2-window":
+        raw.pop("layer_types")
     config_path.write_text(json.dumps(raw))
     tensors = {"logits": logits.detach(), "embedding_gradient": gradient}
     if name == "phi3-longrope":
@@ -159,9 +170,10 @@ save_file({"logits": logits.detach(), "embedding_gradient": reference.get_input_
           path / "reference.safetensors")
 (path / "model.safetensors").unlink()
 
-# Use gguf-py's architecture mappings for Gemma 2 and Phi-3. Transformers
+# Use gguf-py's architecture mappings for Gemma and Phi-3. Transformers
 # evaluates the exact representable weights after Q8_0 rounding.
 for family, arch, model_cls in [
+    ("gemma", gguf.MODEL_ARCH.GEMMA, GemmaForCausalLM),
     ("gemma2", gguf.MODEL_ARCH.GEMMA2, Gemma2ForCausalLM),
     ("phi3-longrope", gguf.MODEL_ARCH.PHI3, Phi3ForCausalLM),
 ]:
@@ -182,7 +194,7 @@ for family, arch, model_cls in [
         name = mapping.get_name(key, try_suffixes=(".weight",))
         assert name is not None, key
         data = tensor.numpy()
-        if arch == gguf.MODEL_ARCH.GEMMA2 and key.endswith("norm.weight"):
+        if family.startswith("gemma") and key.endswith("norm.weight"):
             data = write_weight(writer, name, data + 1) - 1
         elif name == "blk.1.attn_qkv.weight":
             # Exercise both supported Phi-3 QKV layouts in the same model.

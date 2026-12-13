@@ -105,7 +105,11 @@ impl Experts {
                 .extra
                 .get("routed_scaling_factor")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(1.),
+                .unwrap_or(match c.model_type.as_str() {
+                    "deepseek_v3" | "deepseek_v32" => 2.5,
+                    "kimi_linear" => 2.446,
+                    _ => 1.,
+                }),
         })
     }
 

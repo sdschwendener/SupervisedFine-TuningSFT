@@ -7,11 +7,17 @@ mod mla;
 mod rotary;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
+use std::io::Read;
 use std::path::{Component, Path};
 
 use anyhow::{anyhow, ensure, Context, Result};
-use candle_core::{safetensors, DType, Device, Tensor, Var, D};
+#[cfg(feature = "cuda")]
+use candle_core::CudaStorage;
+use candle_core::{
+    backend::BackendStorage, safetensors, CpuStorage, DType, Device, Layout, Shape, Tensor, Var, D,
+};
 use candle_nn::{Activation, Embedding, Linear, Module, RmsNorm};
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -38,6 +44,7 @@ pub struct Config {
     #[serde(default)]
     use_sliding_window: bool,
     sliding_window: Option<usize>,
+    max_window_layers: Option<usize>,
     hidden_act: Option<String>,
     hidden_activation: Option<String>,
     #[serde(default)]
@@ -105,9 +112,11 @@ impl Config {
                     raw[name] = default.into();
                 }
             }
-            if raw.get("tie_word_embeddings").is_none() {
-                raw["tie_word_embeddings"] = true.into();
-            }
+        }
+        if matches!(raw["model_type"].as_str(), Some("gemma" | "gemma2"))
+            && raw.get("tie_word_embeddings").is_none()
+        {
+            raw["tie_word_embeddings"] = true.into();
         }
         if raw["model_type"] == "kimi_linear" {
             kimi::normalize_config(&mut raw)?;
@@ -191,13 +200,17 @@ impl Config {
             config.head_size() >= 2 && config.head_size().is_multiple_of(2),
             "rotary attention requires a positive even head dimension"
         );
+        let qwen = matches!(config.model_type.as_str(), "qwen2" | "qwen3");
+        ensure!(
+            !config.use_sliding_window || qwen || config.model_type == "mistral",
+            "mixed sliding-window attention is unsupported"
+        );
+        if qwen && config.use_sliding_window {
+            config.sliding_window.get_or_insert(4096);
+        }
         ensure!(
             config.window() != Some(0),
             "sliding window must be positive"
-        );
-        ensure!(
-            !config.use_sliding_window || config.model_type == "mistral",
-            "mixed sliding-window attention is unsupported"
         );
         if config.hybrid() && config.layer_types.is_none() {
             let interval = match config.extra.get("full_attention_interval") {
@@ -235,7 +248,9 @@ impl Config {
                 layers.len() == config.num_hidden_layers
                     && layers.iter().all(|layer| match config.model_type.as_str() {
                         "deepseek_v32" => layer == "indexed_attention",
-                        "gemma2" => layer == "full_attention" || layer == "sliding_attention",
+                        "gemma2" | "qwen2" | "qwen3" =>
+                            layer == "full_attention"
+                                || (layer == "sliding_attention" && config.window().is_some()),
                         "kimi_linear" | "qwen3_5_text" =>
                             layer == "linear_attention" || layer == "full_attention",
                         _ => layer == "full_attention",
@@ -284,6 +299,7 @@ impl Config {
             .or(self.hidden_act.as_deref());
         match (self.gemma(), name) {
             (true, None | Some("gelu_pytorch_tanh")) => Ok(Activation::GeluPytorchTanh),
+            (true, Some("gelu")) if self.model_type == "gemma" => Ok(Activation::GeluPytorchTanh),
             (true, Some("gelu")) => Ok(Activation::Gelu),
             (false, None | Some("silu")) => Ok(Activation::Silu),
             _ => anyhow::bail!("unsupported activation {name:?}"),
@@ -327,10 +343,11 @@ impl Config {
     }
 
     fn window(&self) -> Option<usize> {
-        (matches!(
-            self.model_type.as_str(),
-            "mistral" | "mixtral" | "phi3" | "gemma2"
-        ))
+        (self.use_sliding_window
+            || matches!(
+                self.model_type.as_str(),
+                "mistral" | "mixtral" | "phi3" | "gemma2"
+            ))
         .then_some(self.sliding_window)
         .flatten()
     }
@@ -442,6 +459,7 @@ pub fn load_weights(
     config: &Config,
     device: &Device,
     dtype: DType,
+    mut fingerprint: Option<&mut xxhash_rust::xxh3::Xxh3>,
 ) -> Result<HashMap<String, Tensor>> {
     let index = dir.join("model.safetensors.index.json");
     let indexed: Option<Index> = if index.try_exists()? {
@@ -465,9 +483,32 @@ pub fn load_weights(
             "invalid checkpoint shard name {file:?}"
         );
         let path = dir.join(path);
-        for (name, tensor) in safetensors::load(&path, &Device::Cpu)
-            .with_context(|| format!("load {}", path.display()))?
-        {
+        // Read in validated offset order, without keeping a second copy of a whole shard.
+        let mut reader = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let size = reader.metadata()?.len();
+        let mut read = |data: &mut [u8]| -> Result<()> {
+            reader.read_exact(data)?;
+            if let Some(hash) = &mut fingerprint {
+                hash.update(data);
+            }
+            Ok(())
+        };
+        let mut length = [0; 8];
+        read(&mut length)?;
+        let length = u64::from_le_bytes(length);
+        ensure!(
+            length <= 100_000_000 && length + 8 <= size,
+            "invalid Safetensors header length"
+        );
+        let mut header = vec![0; length as usize];
+        read(&mut header)?;
+        let shard: ::safetensors::tensor::Metadata =
+            serde_json::from_slice(&header).with_context(|| format!("load {}", path.display()))?;
+        ensure!(
+            shard.data_len() as u64 == size - length - 8,
+            "Safetensors data length mismatch"
+        );
+        for name in shard.offset_keys() {
             if let Some(index) = &indexed {
                 ensure!(
                     index
@@ -477,6 +518,13 @@ pub fn load_weights(
                     "tensor {name} is not assigned to shard {file}"
                 );
             }
+            let info = shard.info(&name).unwrap();
+            let (start, end) = info.data_offsets;
+            let mut data = vec![0; end - start];
+            read(&mut data)?;
+            let tensor =
+                Tensor::from_raw_buffer(&data, info.dtype.try_into()?, &info.shape, &Device::Cpu)?;
+            drop(data);
             let tensor = match tensor.dtype() {
                 DType::F8E4M3 if blocks.is_some() => {
                     quantized.push(name.clone());
@@ -539,11 +587,15 @@ pub fn load_weights(
     Ok(weights)
 }
 
-#[derive(Clone, Copy)]
 pub enum Training {
     Frozen,
     Full,
-    Lora { rank: usize, scale: f64 },
+    Lora {
+        rank: usize,
+        scale: f64,
+        targets: Vec<String>,
+        seed: Option<u64>,
+    },
 }
 
 struct Adapter {
@@ -554,7 +606,7 @@ struct Adapter {
 
 struct Weights {
     tensors: HashMap<String, Tensor>,
-    parameters: Vec<Var>,
+    parameters: Vec<(String, Var)>,
     adapters: HashMap<String, Adapter>,
     training: Training,
     offset_norm: bool,
@@ -574,7 +626,7 @@ impl Weights {
         if matches!(self.training, Training::Full) {
             let param = Var::from_tensor(tensor)?;
             let value = param.as_tensor().clone();
-            self.parameters.push(param);
+            self.parameters.push((name.to_owned(), param));
             self.tensors.insert(name.to_owned(), value.clone());
             Ok(value)
         } else {
@@ -611,12 +663,31 @@ impl Weights {
             None
         };
         let mut delta = None;
-        if let Training::Lora { rank, scale } = self.training {
-            if adapt {
-                let bound = (input as f64).sqrt().recip();
-                let a = Var::rand(-bound as f32, bound as f32, (rank, input), weight.device())?;
+        if let Training::Lora {
+            rank,
+            scale,
+            ref targets,
+            seed,
+        } = self.training
+        {
+            let module = name.rsplit('.').next().unwrap();
+            if adapt && (targets.is_empty() || targets.iter().any(|t| t == module)) {
+                let bound = (input as f32).sqrt().recip();
+                let a = if let Some(seed) = seed {
+                    let mut rng = StdRng::seed_from_u64(xxhash_rust::xxh3::xxh3_64_with_seed(
+                        name.as_bytes(),
+                        seed,
+                    ));
+                    let data = (0..rank * input)
+                        .map(|_| rng.random_range(-bound..bound))
+                        .collect();
+                    Var::from_vec(data, (rank, input), weight.device())?
+                } else {
+                    Var::rand(-bound, bound, (rank, input), weight.device())?
+                };
                 let b = Var::zeros((output, rank), DType::F32, weight.device())?;
-                self.parameters.extend([a.clone(), b.clone()]);
+                self.parameters.push((format!("{name}.lora_A"), a.clone()));
+                self.parameters.push((format!("{name}.lora_B"), b.clone()));
                 delta = Some((
                     Linear::new(a.as_tensor().clone(), None),
                     Linear::new(b.as_tensor().clone(), None),
@@ -637,9 +708,62 @@ struct Projection {
     delta: Option<(Linear, Linear, f64)>,
 }
 
+// Attach an input-only backward pass to a fresh, contiguous, detached result.
+// Candle's ordinary matmul backward also builds a gradient for frozen weights.
+struct InputGradient<F>(F);
+
+impl<F> candle_core::CustomOp2 for InputGradient<F>
+where
+    F: Fn(&Tensor, &Tensor) -> candle_core::Result<Tensor>,
+{
+    fn name(&self) -> &'static str {
+        "input-gradient"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        y: &CpuStorage,
+        layout: &Layout,
+    ) -> candle_core::Result<(CpuStorage, Shape)> {
+        Ok((y.try_clone(layout)?, layout.shape().clone()))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        _: &CudaStorage,
+        _: &Layout,
+        y: &CudaStorage,
+        layout: &Layout,
+    ) -> candle_core::Result<(CudaStorage, Shape)> {
+        Ok((y.try_clone(layout)?, layout.shape().clone()))
+    }
+
+    fn bwd(
+        &self,
+        x: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        grad: &Tensor,
+    ) -> candle_core::Result<(Option<Tensor>, Option<Tensor>)> {
+        Ok((Some((self.0)(x, grad)?), None))
+    }
+}
+
+fn project(layer: &Linear, x: &Tensor) -> candle_core::Result<Tensor> {
+    if !x.track_op() || layer.weight().track_op() {
+        return layer.forward(x);
+    }
+    let weight = layer.weight().clone();
+    let backward = InputGradient(move |_: &Tensor, grad: &Tensor| grad.matmul(&weight));
+    x.apply_op2(&layer.forward(&x.detach())?, backward)
+}
+
 impl Projection {
     fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let y = self.base.forward(x)?;
+        let y = project(&self.base, x)?;
         match &self.delta {
             Some((a, b, scale)) => {
                 let update = (b.forward(&a.forward(&x.to_dtype(DType::F32)?)?)? * *scale)?;
@@ -970,13 +1094,19 @@ impl Model {
                 None
             };
             let sliding = config.window().is_some()
-                && (!gemma2
-                    || config
-                        .layer_types
-                        .as_ref()
-                        .map_or(index % 2 == 0, |layers| {
-                            layers[index] == "sliding_attention"
-                        }));
+                && match config.model_type.as_str() {
+                    "gemma2" | "qwen2" | "qwen3" => config.layer_types.as_ref().map_or_else(
+                        || {
+                            if gemma2 {
+                                index % 2 == 0
+                            } else {
+                                index >= config.max_window_layers.unwrap_or(28)
+                            }
+                        },
+                        |layers| layers[index] == "sliding_attention",
+                    ),
+                    _ => true,
+                };
             let mixer = if config.model_type == "kimi_linear"
                 && config
                     .layer_types
@@ -1059,7 +1189,7 @@ impl Model {
                 .and_then(|x| x.as_u64())
                 .unwrap_or(match config.model_type.as_str() {
                     "kimi_linear" => 1,
-                    "deepseek_v32" => 3,
+                    "deepseek_v3" | "deepseek_v32" => 3,
                     _ => 0,
                 });
             let routed = config
@@ -1104,6 +1234,15 @@ impl Model {
             });
         }
         let norm = weights.norm(&format!("{prefix}.norm"), width, config.rms_norm_eps)?;
+        if let Training::Lora { targets, .. } = &weights.training {
+            for target in targets {
+                let suffix = format!(".{target}.weight");
+                ensure!(
+                    weights.adapters.keys().any(|key| key.ends_with(&suffix)),
+                    "no eligible LoRA projection named {target}"
+                );
+            }
+        }
         let head = if config.tie_word_embeddings {
             // Serialize only the canonical embedding tensor for tied models.
             weights.tensors.remove("lm_head.weight");
@@ -1135,8 +1274,8 @@ impl Model {
         })
     }
 
-    pub fn parameters(&self) -> Vec<Var> {
-        self.weights.parameters.clone()
+    pub fn parameters(&self) -> &[(String, Var)] {
+        &self.weights.parameters
     }
 
     pub fn forward(&self, ids: &[u32], start: usize) -> Result<Tensor> {
@@ -1188,14 +1327,15 @@ impl Model {
                 },
             )?;
         }
-        let logits =
-            self.head
-                .forward(&self.norm.forward(&x.narrow(0, start, length - start)?)?)?;
+        let logits = project(
+            &self.head,
+            &self.norm.forward(&x.narrow(0, start, length - start)?)?,
+        )?;
         Ok(softcap(logits, self.output_cap)?.to_dtype(DType::F32)?)
     }
 
-    pub fn save_adapter(&self, base: &Path, dir: &Path) -> Result<()> {
-        let Training::Lora { rank, scale } = self.weights.training else {
+    pub fn save_adapter(&self, base: &Path, dir: &Path, fingerprint: &str) -> Result<()> {
+        let Training::Lora { rank, scale, .. } = self.weights.training else {
             return Err(anyhow!("adapter export requires LoRA training"));
         };
         let mut tensors = HashMap::new();
@@ -1223,10 +1363,11 @@ impl Model {
             "fan_in_fan_out": false
         });
         serde_json::to_writer_pretty(File::create(dir.join("adapter_config.json"))?, &config)?;
-        Ok(safetensors::save(
+        save_safetensors(
             &tensors,
-            dir.join("adapter_model.safetensors"),
-        )?)
+            &dir.join("adapter_model.safetensors"),
+            Some(fingerprint),
+        )
     }
 
     pub fn save_merged(&self, path: &Path) -> Result<()> {
@@ -1243,11 +1384,15 @@ impl Model {
             };
             tensors.insert(name.clone(), updated.detach().to_device(&Device::Cpu)?);
         }
-        save_safetensors(&tensors, path)
+        save_safetensors(&tensors, path, None)
     }
 }
 
-pub fn apply_adapter(weights: &mut HashMap<String, Tensor>, dir: &Path) -> Result<()> {
+pub fn apply_adapter(
+    weights: &mut HashMap<String, Tensor>,
+    dir: &Path,
+    fingerprint: &str,
+) -> Result<()> {
     let config: serde_json::Value =
         serde_json::from_reader(File::open(dir.join("adapter_config.json"))?)?;
     ensure!(
@@ -1285,7 +1430,20 @@ pub fn apply_adapter(weights: &mut HashMap<String, Tensor>, dir: &Path) -> Resul
         .as_f64()
         .filter(|n| n.is_finite() && *n > 0.)
         .context("invalid adapter alpha")?;
-    let mut tensors = safetensors::load(dir.join("adapter_model.safetensors"), &Device::Cpu)?;
+    let data = std::fs::read(dir.join("adapter_model.safetensors"))?;
+    let (_, header) = ::safetensors::SafeTensors::read_metadata(&data)?;
+    if let Some(expected) = header
+        .metadata()
+        .as_ref()
+        .and_then(|m| m.get("base_xxh3_128"))
+    {
+        ensure!(
+            expected == fingerprint,
+            "adapter was trained on a different base checkpoint"
+        );
+    }
+    let mut tensors = safetensors::load_buffer(&data, &Device::Cpu)?;
+    drop(data);
     ensure!(!tensors.is_empty(), "adapter contains no tensors");
     while let Some(key) = tensors.keys().next().cloned() {
         const PREFIX: &str = "base_model.model.";
@@ -1321,8 +1479,24 @@ fn merge(weight: &Tensor, a: &Tensor, b: &Tensor, scale: f64) -> Result<Tensor> 
     Ok((weight.to_dtype(DType::F32)? + delta)?.to_dtype(weight.dtype())?)
 }
 
-fn save_safetensors(tensors: &HashMap<String, Tensor>, path: &Path) -> Result<()> {
-    let metadata = HashMap::from([("format".to_owned(), "pt".to_owned())]);
+pub fn ensure_finite(name: &str, tensor: &Tensor) -> Result<()> {
+    let sum = tensor.sum_all()?.to_dtype(DType::F32)?.to_scalar::<f32>()?;
+    ensure!(sum.is_finite(), "refusing to save non-finite tensor {name}");
+    Ok(())
+}
+
+fn save_safetensors(
+    tensors: &HashMap<String, Tensor>,
+    path: &Path,
+    fingerprint: Option<&str>,
+) -> Result<()> {
+    for (name, tensor) in tensors {
+        ensure_finite(name, tensor)?;
+    }
+    let mut metadata = HashMap::from([("format".to_owned(), "pt".to_owned())]);
+    if let Some(hash) = fingerprint {
+        metadata.insert("base_xxh3_128".to_owned(), hash.to_owned());
+    }
     Ok(::safetensors::serialize_to_file(
         tensors,
         Some(metadata),

@@ -66,6 +66,7 @@ struct Example {
     completion: String,
 }
 
+#[derive(Hash)]
 struct Sequence {
     inputs: Vec<u32>,
     targets: Vec<u32>,

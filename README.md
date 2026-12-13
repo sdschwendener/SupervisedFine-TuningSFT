@@ -49,7 +49,8 @@ checkpoint format in both modes.
 The `hf` commands accept a local directory containing `config.json`,
 `tokenizer.json`, and either `model.safetensors` or
 `model.safetensors.index.json` with its shards. Supply a checkpoint obtained
-through your normal Hugging Face access. The CLI reads local files.
+through your normal Hugging Face access. The CLI reads weights one tensor at
+a time. The model and trainable parameters still need to fit in memory.
 
 ```sh
 cargo run --locked -- hf train --model ./base-model --data train.jsonl \
@@ -64,22 +65,53 @@ cargo run --locked -- hf merge --model ./base-model --adapter ./adapter \
 
 Omit `--adapter-only` to save a merged model directly after training, or omit
 `--lora-rank` to update all parameters. Output directories must be new. Reload
-adapters against the exact checkpoint used for training. The adapter format is
-plain PEFT LoRA. Merging inside the Rust CLI is covered by the tests.
+adapters against the exact checkpoint used for training. New PEFT LoRA adapters
+include a fingerprint of the weight files, `config.json` and `tokenizer.json`.
+The CLI checks these bytes on reload and accepts older adapters without a fingerprint.
+
+Use `--gradient-accumulation-steps 4` to train on four examples per update.
+Each supervised token has equal weight, including in the last partial batch.
+`--max-grad-norm 1.0` clips the global norm after accumulation. The defaults
+are one example per update and no clipping.
+
+Use `--lora-targets q_proj,v_proj` to train only projections with those names.
+The default covers all eligible projections. Every requested name must match.
+Use `--seed 7` for repeatable LoRA initialization and `--shuffle-seed 8` to
+shuffle the dataset each epoch. By default examples stay in file order.
+
+`--checkpoint state.safetensors` saves FP32 trainable weights and AdamW moments
+after each completed epoch. Allow about 12 bytes per trainable parameter and
+space for a second copy during atomic replacement. This works for full SFT
+and LoRA. Resume with the same base, training data, and optimizer settings.
+`--epochs` includes completed epochs. Use a new output directory each time.
+
+```sh
+cargo run --locked -- hf train --model ./base-model --data train.jsonl --lora-rank 8 \
+  --epochs 1 --checkpoint state.safetensors --adapter-only --output ./first
+cargo run --locked -- hf train --model ./base-model --data train.jsonl --lora-rank 8 \
+  --epochs 3 --resume-from state.safetensors --checkpoint state.safetensors \
+  --adapter-only --output ./final
+```
+
+An interrupted epoch restarts at its beginning. Omit `--checkpoint` on
+resume to leave the state file unchanged.
 
 Use the same prompt format for training and generation. Render instruction/chat
 templates before passing text to the CLI. Prompt and completion are tokenized
 separately to keep the inference prefix identical to the training prefix. EOS
 comes from the model's generation config or model config. Use `--eos-token-id`
 to select a different terminator, and `--add-bos` when the checkpoint expects a
-BOS token. Examples exceeding `--max-length` are rejected with their line
-number. The default is 512 tokens.
+BOS token. A merged checkpoint retains an explicit EOS override. When using
+an adapter alone, supply the override again at inference or merge time.
+Examples exceeding `--max-length` are rejected with their line
+number. The default is 512 tokens. The CLI disables saved tokenizer padding
+and truncation before encoding.
 
 | Configuration | Implemented coverage |
 | --- | --- |
 | Llama | Dense decoder, grouped-query attention, default, linear, and Llama 3 RoPE |
 | Mistral | Dense decoder including a uniform sliding window |
-| Qwen2 and dense Qwen3 | Qwen2 projection biases and dense Qwen3 query/key normalization |
+| Qwen2 and dense Qwen3 | Mixed sliding-window and full attention, Qwen2 projection biases and dense Qwen3 query/key normalization |
 | Gemma 1 | Offset RMS norm, embedding scale, GELU |
 | Gemma 2 | Alternating local and global causal attention, query scaling, attention and output soft caps, and post-sublayer normalization |
 | Phi-3 | Packed attention and MLP projections, short- and long-context LongRoPE tables, and legacy `su`/`yarn` spellings |
@@ -99,8 +131,9 @@ The training objective is completion cross-entropy.
 CPU FP32 is the tested path. A CUDA build is available via
 `cargo run --locked --features cuda -- hf … --device cuda --dtype bf16`
 with a CUDA toolkit and compatible GPU. GPU execution and 9B-scale training
-remain unverified. This implementation uses one example per optimizer step and
-an unfused backward pass. Sequence length, model size, and available memory limit training.
+remain unverified. BF16 full training uses FP32 master weights and AdamW moments.
+Qwen3.5 and Kimi Linear recompute recurrent states in 32-token chunks during
+backpropagation to reduce peak memory.
 
 ### GGUF export
 
@@ -120,10 +153,10 @@ GGUF.
 
 Pass a single GGUF file and the matching Hugging Face config and tokenizer
 directory. The directory can contain only metadata. The importer handles the
-llama.cpp Llama/Mistral, Mixtral, Qwen2, dense Qwen3, Gemma 2, and Phi-3 layouts. It expands
+llama.cpp Llama/Mistral, Mixtral, Qwen2, dense Qwen3, Gemma 1 and 2, and Phi-3 layouts. It expands
 weights into the chosen training dtype, restores query/key row ordering where
 required, and separates packed Mixtral experts. Plan memory for expanded
-weights and activations. The importer reverses Gemma 2's RMSNorm offset and
+weights and activations. The importer reverses Gemma's RMSNorm offset and
 accepts Phi-3 packed or split QKV projections. Phi-3 LongRoPE factor tensors,
 when present, must match the Hugging Face configuration. Supply the same GGUF
 file when reloading an adapter.
@@ -143,7 +176,8 @@ with Candle. It trains rank-4 adapters for 12 steps and checks merged
 predictions against the live adapters. Cases include the Qwen3.5 text
 decoder in both checkpoint layouts, V3, the V3-based K2 configuration,
 Mixtral, sharded FP8 V3 with YaRN, Kimi Linear, DeepSeek V3.2, Gemma 2,
-and Phi-3 LongRoPE. Mixtral, Gemma 2, and Phi-3 also have Q8_0 GGUF tests.
+Qwen2 and Qwen3 sliding windows, and Phi-3 LongRoPE. Mixtral, Gemma 1 and 2,
+and Phi-3 also have Q8_0 GGUF tests.
 V3.2 uses a two-token index budget on
 seven-token examples. The Phi-3 check crosses its original context boundary
 and verifies the short table again on a subsequent forward pass.

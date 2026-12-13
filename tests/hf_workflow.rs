@@ -247,6 +247,10 @@ fn trains_and_reloads_hugging_face_models() -> Result<()> {
     Ok(())
 }
 
+const EXAMPLES: &str = r#"{"prompt":"learn this","completion":"answer"}
+{"prompt":"other input","completion":"other answer"}
+{"prompt":"this","completion":"answer"}"#;
+
 #[test]
 fn adapter_only_round_trips_against_its_base() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -254,10 +258,7 @@ fn adapter_only_round_trips_against_its_base() -> Result<()> {
     let adapter = temp.path().join("adapter");
     let dataset = temp.path().join("train.jsonl");
     fixture(&base, "qwen2", true)?;
-    fs::write(
-        &dataset,
-        "{\"prompt\":\"learn this\",\"completion\":\"answer\"}\n",
-    )?;
+    fs::write(&dataset, EXAMPLES)?;
     let dataset = dataset.to_str().unwrap();
     let adapter = adapter.to_str().unwrap();
     let log = cli(
@@ -271,6 +272,10 @@ fn adapter_only_round_trips_against_its_base() -> Result<()> {
             "--output",
             adapter,
             "--adapter-only",
+            "--gradient-accumulation-steps",
+            "2",
+            "--max-grad-norm",
+            "1",
             "--lora-rank",
             "4",
             "--epochs",
@@ -305,6 +310,66 @@ fn adapter_only_round_trips_against_its_base() -> Result<()> {
         &["--adapter", adapter, "--output", merged.to_str().unwrap()],
     );
     assert_eq!(observed, evaluate(&merged, dataset));
+    // Matching names and shapes alone must not allow applying the adapter twice.
+    let mismatch = Command::new(env!("CARGO_BIN_EXE_rust-sft"))
+        .args(["hf", "evaluate", "--model"])
+        .arg(&merged)
+        .args(["--data", dataset, "--adapter", adapter])
+        .output()?;
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("different base checkpoint"));
+    Ok(())
+}
+
+#[test]
+fn resumes_seeded_lora_with_identical_weights() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().join("base");
+    fixture(&base, "qwen2", true)?;
+    let data = dir.path().join("train.jsonl");
+    fs::write(&data, EXAMPLES)?;
+    let state = dir.path().join("state.safetensors");
+    let run = |name: &str, epochs: &str, extra: &[&str]| {
+        let output = dir.path().join(name);
+        let mut args = vec![
+            "--data",
+            data.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--epochs",
+            epochs,
+            "--adapter-only",
+            "--lora-rank",
+            "4",
+            "--lora-targets",
+            "q_proj,v_proj",
+            "--seed",
+            "7",
+            "--shuffle-seed",
+            "8",
+            "--gradient-accumulation-steps",
+            "2",
+            "--max-grad-norm",
+            "0.1",
+        ];
+        args.extend(extra);
+        cli("train", &base, &args);
+        output.join("adapter_model.safetensors")
+    };
+    let state = state.to_str().unwrap();
+    let expected = run("whole", "3", &[]);
+    run("first", "1", &["--checkpoint", state]);
+    let resumed = run(
+        "last",
+        "3",
+        &["--resume-from", state, "--checkpoint", state],
+    );
+    let actual = safetensors::load(resumed, &Device::Cpu)?;
+    assert_eq!(actual.len(), 4);
+    for (key, value) in safetensors::load(expected, &Device::Cpu)? {
+        assert!(key.contains(".q_proj.") || key.contains(".v_proj."));
+        assert_eq!(actual[&key].to_vec2::<f32>()?, value.to_vec2::<f32>()?);
+    }
     Ok(())
 }
 
@@ -340,17 +405,24 @@ cp "$1/test.gguf" "$5"
     let content = gguf_file::Content::read(&mut fs::File::open(exported)?)?;
     assert!(content.tensor_infos.contains_key("test"));
 
-    fs::write(&shim, r#"printf invalid > "$5""#)?;
     let bad = temp.path().join("bad.gguf");
-    let result = Command::new(env!("CARGO_BIN_EXE_rust-sft"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rust-sft"));
+    command
         .args(["hf", "export-gguf", "--model"])
-        .arg(base)
+        .arg(&base)
         .args(["--python", "sh", "--converter"])
-        .arg(shim)
+        .arg(&shim)
         .arg("--output")
-        .arg(&bad)
-        .output()?;
-    assert!(!result.status.success());
+        .arg(&bad);
+    // Leave a readable header but truncate the tensor payload.
+    fs::File::options()
+        .write(true)
+        .open(base.join("test.gguf"))?
+        .set_len(content.tensor_data_offset + 1)?;
+    assert!(!command.output()?.status.success());
+    assert!(!bad.exists());
+    fs::write(&shim, r#"printf invalid > "$5""#)?;
+    assert!(!command.output()?.status.success());
     assert!(!bad.exists());
     Ok(())
 }

@@ -19,7 +19,7 @@ pub fn load(
         .to_string()?;
     let expected = match c.model_type.as_str() {
         "llama" | "mistral" | "mixtral" => "llama",
-        arch @ ("qwen2" | "qwen3" | "gemma2" | "phi3") => arch,
+        arch @ ("qwen2" | "qwen3" | "gemma" | "gemma2" | "phi3") => arch,
         other => anyhow::bail!("GGUF import does not support {other}"),
     };
     ensure!(
@@ -144,7 +144,7 @@ pub fn load(
             }
         };
         // llama.cpp folds Gemma's unit offset into the serialized RMSNorm weights.
-        if arch == "gemma2" && mapped.ends_with("norm.weight") {
+        if c.gemma() && mapped.ends_with("norm.weight") {
             tensor = (tensor - 1.)?;
         }
         weights.insert(mapped, tensor.to_dtype(dtype)?.to_device(device)?);

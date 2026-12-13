@@ -129,6 +129,63 @@ pub(super) fn recurrent_delta(
     let (len, heads, key_dim) = k.dims3()?;
     let value_dim = v.dim(2)?;
     let mut state = Tensor::zeros((heads, key_dim, value_dim), DType::F32, v.device())?;
+    const CHUNK: usize = 32;
+    if len <= CHUNK || ![q, k, v, beta, decay].iter().any(|t| t.track_op()) {
+        return Ok(delta_steps(state, q, k, v, beta, decay)?.0);
+    }
+
+    // Checkpoint chunk boundaries. Include the state in both the input and
+    // output so backpropagation crosses boundaries without truncating history.
+    let features = Tensor::cat(&[q, k, v, &beta.unsqueeze(2)?, decay], 2)?;
+    let state_size = state.elem_count();
+    let decay_dim = decay.dim(2)?;
+    let mut outputs = Vec::new();
+    for start in (0..len).step_by(CHUNK) {
+        let count = CHUNK.min(len - start);
+        let tokens = features.narrow(0, start, count)?;
+        let token_shape = tokens.shape().clone();
+        let input = Tensor::cat(&[state.flatten_all()?, tokens.flatten_all()?], 0)?;
+        let run = move |input: &Tensor| -> candle_core::Result<Tensor> {
+            let state = input
+                .narrow(0, 0, state_size)?
+                .reshape((heads, key_dim, value_dim))?;
+            let tokens = input
+                .narrow(0, state_size, token_shape.elem_count())?
+                .reshape(&token_shape)?;
+            let q = tokens.narrow(2, 0, key_dim)?;
+            let k = tokens.narrow(2, key_dim, key_dim)?;
+            let v = tokens.narrow(2, 2 * key_dim, value_dim)?;
+            let gate = 2 * key_dim + value_dim;
+            let beta = tokens.narrow(2, gate, 1)?.squeeze(2)?;
+            let decay = tokens.narrow(2, gate + 1, decay_dim)?;
+            let (output, state) = delta_steps(state, &q, &k, &v, &beta, &decay)?;
+            Tensor::cat(&[state.flatten_all()?, output.flatten_all()?], 0)
+        };
+        let result = run(&input.detach())?;
+        let backward = InputGradient(move |x: &Tensor, grad: &Tensor| {
+            let x = Var::from_tensor(&x.detach())?;
+            let objective = (run(&x)? * grad)?.sum_all()?;
+            objective
+                .backward()?
+                .remove(&x)
+                .ok_or_else(|| candle_core::Error::Msg("missing delta gradient".into()))
+        });
+        let result = input.apply_op2(&result, backward)?;
+        state = result.narrow(0, 0, state_size)?;
+        outputs.push(result.narrow(0, state_size, count * heads * value_dim)?);
+    }
+    Tensor::cat(&outputs, 0)?.reshape((len, heads, value_dim))
+}
+
+fn delta_steps(
+    mut state: Tensor,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    beta: &Tensor,
+    decay: &Tensor,
+) -> candle_core::Result<(Tensor, Tensor)> {
+    let len = k.dim(0)?;
     let mut outputs = Vec::with_capacity(len);
     for index in 0..len {
         state = state.broadcast_mul(&decay.get(index)?.unsqueeze(2)?)?;
@@ -144,5 +201,27 @@ pub(super) fn recurrent_delta(
                 .squeeze(1)?,
         );
     }
-    Tensor::stack(&outputs, 0)
+    Ok((Tensor::stack(&outputs, 0)?, state))
+}
+
+#[test]
+fn checkpointed_delta_matches_unrolled_gradients() -> Result<()> {
+    let device = &Device::Cpu;
+    // Two full chunks and a final token, with both Qwen and Kimi decay layouts.
+    for channels in [1, 4] {
+        let var = |d| Var::rand(0.05f32, 0.3, (65, 2, d), device);
+        let (q, k, v, decay) = (var(4)?, var(4)?, var(6)?, var(channels)?);
+        let beta = Var::rand(0.1f32, 0.9, (65, 2), device)?;
+        let initial = Tensor::zeros((2, 4, 6), DType::F32, device)?;
+        let expected = delta_steps(initial, &q, &k, &v, &beta, &decay)?.0;
+        let actual = recurrent_delta(&q, &k, &v, &beta, &decay)?;
+        let error = |x: &Tensor, y: &Tensor| (x - y)?.abs()?.max_all()?.to_scalar::<f32>();
+        assert!(error(&expected, &actual)? < 1e-6);
+        let reference = expected.sum_all()?.backward()?;
+        let gradients = actual.sum_all()?.backward()?;
+        for var in [&q, &k, &v, &beta, &decay] {
+            assert!(error(reference.get(var).unwrap(), gradients.get(var).unwrap())? < 1e-6);
+        }
+    }
+    Ok(())
 }
